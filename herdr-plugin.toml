@@ -1,6 +1,6 @@
 id = "herdr-usage"
 name = "Usage"
-version = "0.2.0"
+version = "0.3.0"
 min_herdr_version = "0.9.5"
 description = "Claude and Codex plan limits and live CPU, memory, disk and network for every machine"
 platforms = ["linux", "macos"]

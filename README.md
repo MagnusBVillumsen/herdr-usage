@@ -17,10 +17,16 @@ A [Herdr](https://herdr.dev) plugin that shows, at a glance:
  Machines
 
   ● thor        linux · load 3.2/24  2 blocked · 6 idle
-    CPU   ██░░░░░░░░░░  14%           ··························▁▂▁▂▃▅▃▂▁▁▂▃▂
-    Mem   ██░░░░░░░░░░  20.4/125 GB   ··························▂▂▂▂▂▂▂▂▂▂▂▂▂
+    CPU   ██░░░░░░░░░░  14%                       ▃▆▅▂               peak 71%
+                                      ▁▁▂▁▁▂▂▁▂▃▅█████▆▃▂▁▁▂▁▂▁▁▂▃▂▂▁
+    Mem   ██░░░░░░░░░░  20.4/125 GB                                  peak 17%
+                                      ▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃▃
     Swap  ░░░░░░░░░░░░  0.0/64 GB     Disk  ██████████░░  354 GB free
-    Net   ↓ 1.2 MB/s    ↑ 340 KB/s        ·······▁▁▂▅▇▃▁ ·······▁▁▁▁▂▁▁▁
+    Net ↓ 1.2 MB/s                                ▂▇█▅               peak 1.9 MB/s
+                                      ▁▁▁▁▁▁▁▁▁▁▅████▆▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+        ↑ 340 KB/s                                                   peak 412 KB/s
+                                      ▁▁▁▁▁▁▁▁▁▁▂▃▅▃▂▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁
+                                      -10m          -5m           now
 
   ○ heimdall    offline  ssh: connect to host heimdall port 22: Connection timed out
 ```
@@ -29,8 +35,13 @@ The `│` on a limit bar marks how much of the window has passed. *Pace* is
 where use ends at the reset if it goes on at this rate. A bar turns yellow
 from 70% used or a pace of 85%, and red from 90% used or a pace of 100%.
 
-Machines are sampled every three seconds (offline ones every fifteen) and the
-graphs keep the last 40 samples. Press `r` to refresh, `j`/`k` to scroll and
+The graphs cover the last ten minutes, oldest on the left; each column is the
+average of its slice of time, and a gap means the machine was not sampled.
+CPU and memory go to 100%; the network scales to its peak. While the popup is
+open, machines are sampled every three seconds (offline ones every fifteen).
+To open on full graphs, keep `herdr-usage sample` running, for example as a
+user service: it samples every five seconds and shares its history through
+`~/.cache/herdr-usage/history.json`, and the popup shows it. Press `r` to refresh, `j`/`k` to scroll and
 `q` or `Esc` to close. The layout narrows down to about 46 columns, so it also
 fits in a split next to your agents.
 

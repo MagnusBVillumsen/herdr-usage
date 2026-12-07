@@ -1,10 +1,8 @@
-use std::collections::VecDeque;
-
 use chrono::{Local, TimeZone};
 use crossterm::style::Color;
 
 use crate::limits::{Level, Plan, Plans, Window};
-use crate::machines::{History, Load, Machine, Pressure, Status};
+use crate::machines::{History, Load, Machine, Pressure, SPAN, Series, Status};
 
 pub type Line = Vec<(Option<Color>, String)>;
 
@@ -57,22 +55,92 @@ fn bar(line: &mut Line, p: f64, width: usize, c: Color, mark: Option<f64>) {
 
 const SPARKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
-/// The last `width` samples as bars scaled to `max`, newest on the right.
-fn spark(line: &mut Line, samples: &VecDeque<Option<f64>>, width: usize, max: f64, c: Color) {
-    let skip = samples.len().saturating_sub(width);
-    let pad = width.saturating_sub(samples.len());
-    line.push((DIM, "·".repeat(pad)));
-    let mut text = String::new();
-    for s in samples.iter().skip(skip) {
-        text.push(match s {
-            Some(v) if max > 0.0 => {
-                let i = (v / max * SPARKS.len() as f64).ceil() as usize;
-                SPARKS[i.clamp(1, SPARKS.len()) - 1]
-            }
-            _ => '·',
-        });
+/// The last `SPAN` seconds as two rows of bars, oldest on the left. Each
+/// column averages the samples in its slice of time; a slice without samples
+/// stays blank, so a gap reads as a gap.
+fn graph(q: &Series, now: f64, width: usize, max: f64) -> [String; 2] {
+    let step = SPAN / width as f64;
+    let mut cols = vec![(0.0, 0u32); width];
+    for (t, v) in q {
+        let age = (now - t).max(0.0);
+        if age >= SPAN {
+            continue;
+        }
+        let i = width - 1 - ((age / step) as usize).min(width - 1);
+        cols[i].0 += v;
+        cols[i].1 += 1;
     }
-    line.push((Some(c), text));
+    let (mut top, mut bottom) = (String::new(), String::new());
+    for (sum, n) in cols {
+        if n == 0 {
+            top.push(' ');
+            bottom.push(' ');
+            continue;
+        }
+        let v = sum / n as f64;
+        let level = if max > 0.0 {
+            (v / max * 16.0).ceil() as usize
+        } else {
+            0
+        };
+        let level = level.clamp(1, 16);
+        bottom.push(SPARKS[level.min(8) - 1]);
+        top.push(if level > 8 { SPARKS[level - 9] } else { ' ' });
+    }
+    [top, bottom]
+}
+
+fn peak(q: &Series, now: f64) -> Option<f64> {
+    q.iter()
+        .filter(|(t, _)| now - t < SPAN)
+        .map(|(_, v)| *v)
+        .reduce(f64::max)
+}
+
+/// Columns a graph's peak label takes after the graph.
+const PEAK: usize = 15;
+
+/// One metric: its text on the left, two rows of graph on the right.
+fn graphed(
+    lines: &mut Vec<Line>,
+    left: Line,
+    q: &Series,
+    (now, width): (f64, usize),
+    max: f64,
+    c: Color,
+    label: impl Fn(f64) -> String,
+) {
+    let [top, bottom] = graph(q, now, width, max);
+    let mut first = left;
+    let mut second = vec![(None, " ".repeat(ROW))];
+    match peak(q, now) {
+        Some(p) => {
+            first.push((Some(c), top));
+            first.push((DIM, format!(" peak {}", label(p))));
+            second.push((Some(c), bottom));
+        }
+        None => first.push((DIM, "collecting…".into())),
+    }
+    lines.push(first);
+    lines.push(second);
+}
+
+/// `-10m` under the left end of the graphs, `now` under the right.
+fn axis(width: usize) -> Line {
+    let start = format!("-{:.0}m", SPAN / 60.0);
+    let mid = format!("-{:.0}m", SPAN / 120.0);
+    let mut text = vec![' '; width];
+    let mut put = |at: usize, s: &str| {
+        for (i, ch) in s.chars().enumerate() {
+            if let Some(slot) = text.get_mut(at + i) {
+                *slot = ch;
+            }
+        }
+    };
+    put(0, &start);
+    put((width / 2).saturating_sub(mid.len() / 2), &mid);
+    put(width.saturating_sub(3), "now");
+    vec![(None, " ".repeat(ROW)), (DIM, text.into_iter().collect())]
 }
 
 pub fn until(ts: i64, now: i64) -> String {
@@ -264,19 +332,22 @@ fn machine_lines(lines: &mut Vec<Line>, slot: &Slot, width: usize, graphs: bool)
     lines.push(head);
 
     let gw = if graphs {
-        width.saturating_sub(ROW + 1).min(40)
+        width.saturating_sub(ROW + PEAK).min(60)
     } else {
         0
     };
-    let gw = if gw >= 8 { gw } else { 0 };
+    let gw = if gw >= 12 { gw } else { 0 };
     let h = &slot.history;
+    let now = crate::machines::clock();
+    let pct = |p: f64| format!("{p:.0}%");
 
     let c = color(level_of(l.cpu, 85.0, 95.0));
-    let mut cpu = row("CPU", l.cpu, c, format!("{:.0}%", l.cpu));
+    let cpu = row("CPU", l.cpu, c, format!("{:.0}%", l.cpu));
     if gw > 0 {
-        spark(&mut cpu, &h.cpu, gw, 100.0, Color::Cyan);
+        graphed(lines, cpu, &h.cpu, (now, gw), 100.0, Color::Cyan, pct);
+    } else {
+        lines.push(cpu);
     }
-    lines.push(cpu);
 
     let mem = l.mem_used as f64 / l.mem_total as f64 * 100.0;
     let mc = match l.pressure {
@@ -286,16 +357,17 @@ fn machine_lines(lines: &mut Vec<Line>, slot: &Slot, width: usize, graphs: bool)
         None => color(level_of(mem, 85.0, 95.0)),
     };
     let total = gib(l.mem_total);
-    let mut m = row(
+    let m = row(
         "Mem",
         mem,
         mc,
         format!("{:.1}/{total:.0} GB", gib(l.mem_used)),
     );
     if gw > 0 {
-        spark(&mut m, &h.mem, gw, 100.0, Color::Cyan);
+        graphed(lines, m, &h.mem, (now, gw), 100.0, Color::Blue, pct);
+    } else {
+        lines.push(m);
     }
-    lines.push(m);
 
     let mut swap = if l.swap_total == 0 {
         let mut line = vec![(None, "    ".into()), (DIM, format!("{:<6}", "Swap"))];
@@ -328,26 +400,30 @@ fn machine_lines(lines: &mut Vec<Line>, slot: &Slot, width: usize, graphs: bool)
         None => lines.push(swap),
     }
 
-    let (rx, tx) = (
-        h.rx.back().copied().flatten(),
-        h.tx.back().copied().flatten(),
-    );
+    let (rx, tx) = (History::latest(&h.rx, now), History::latest(&h.tx, now));
     let show = |r: Option<f64>| r.map(rate).unwrap_or_else(|| "…".into());
-    let mut net = vec![(None, "    ".into()), (DIM, format!("{:<6}", "Net"))];
-    net.push((Some(Color::Cyan), format!("↓ {:<12}", show(rx))));
-    net.push((Some(Color::Magenta), format!("↑ {:<16}", show(tx))));
-    if gw >= 9 {
-        let max =
-            h.rx.iter()
-                .chain(h.tx.iter())
-                .flatten()
-                .fold(100.0 * 1024.0, |a: f64, b| a.max(*b));
-        let half = (gw - 1) / 2;
-        spark(&mut net, &h.rx, half, max, Color::Cyan);
-        net.push((None, " ".into()));
-        spark(&mut net, &h.tx, half, max, Color::Magenta);
+    if gw == 0 {
+        let mut net = vec![(None, "    ".into()), (DIM, format!("{:<6}", "Net"))];
+        net.push((Some(Color::Green), format!("↓ {:<12}", show(rx))));
+        net.push((Some(Color::Magenta), format!("↑ {}", show(tx))));
+        lines.push(net);
+        return;
     }
-    lines.push(net);
+    // A quiet link stays low instead of filling the graph with noise.
+    const FLOOR: f64 = 64.0 * 1024.0;
+    for (name, q, now_rate, c) in [
+        ("Net ↓", &h.rx, rx, Color::Green),
+        ("    ↑", &h.tx, tx, Color::Magenta),
+    ] {
+        let left = vec![
+            (None, "    ".into()),
+            (DIM, format!("{name:<6}")),
+            (Some(c), format!("{:<28}", show(now_rate))),
+        ];
+        let max = peak(q, now).unwrap_or(0.0).max(FLOOR);
+        graphed(lines, left, q, (now, gw), max, c, rate);
+    }
+    lines.push(axis(gw));
 }
 
 pub fn render(state: &State, width: usize, graphs: bool, now: i64) -> Vec<Line> {
@@ -474,12 +550,27 @@ mod tests {
     }
 
     #[test]
-    fn sparks_scale_and_pad() {
-        let mut line = Line::new();
-        let q: VecDeque<_> = [Some(0.0), None, Some(50.0), Some(100.0)].into();
-        spark(&mut line, &q, 6, 100.0, Color::Cyan);
-        let text: String = line.iter().map(|(_, s)| s.as_str()).collect();
-        assert_eq!(text, "··▁·▄█");
+    fn graphs_bucket_by_time_and_leave_gaps() {
+        let now = 10_000.0;
+        let step = SPAN / 4.0;
+        let q: Series = [
+            (now - 3.5 * step, 0.0),
+            (now - 1.5 * step, 50.0),
+            (now - 0.5 * step, 100.0),
+            (now - 0.4 * step, 100.0),
+        ]
+        .into();
+        let [top, bottom] = graph(&q, now, 4, 100.0);
+        assert_eq!(bottom, "▁ ██");
+        assert_eq!(top, "   █");
+        assert_eq!(peak(&q, now), Some(100.0));
+        assert_eq!(graph(&Series::new(), now, 3, 100.0), ["   ", "   "]);
+    }
+
+    #[test]
+    fn axis_labels_both_ends() {
+        let text: String = axis(20).iter().map(|(_, s)| s.as_str()).collect();
+        assert_eq!(text.trim(), "-10m     -5m     now");
     }
 
     #[test]

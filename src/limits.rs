@@ -162,7 +162,7 @@ fn dir(var: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| home().join(default))
 }
 
-fn cache_dir() -> PathBuf {
+pub fn cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".cache"))

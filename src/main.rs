@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use machines::clock;
+
 use anyhow::Result;
 use chrono::{Local, TimeZone};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -21,6 +23,13 @@ use view::{Line, Slot, State};
 const PLAN_PERIOD: Duration = Duration::from_secs(30);
 const MACHINE_PERIOD: Duration = Duration::from_secs(3);
 const OFFLINE_PERIOD: Duration = Duration::from_secs(15);
+/// The sampler runs all day, so it asks less often.
+const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+const SAMPLE_OFFLINE_PERIOD: Duration = Duration::from_secs(30);
+/// How often the history is shared through the cache file.
+const SHARE_PERIOD: Duration = Duration::from_secs(3);
+/// A sampler that has not written for this long has stopped.
+const SAMPLER_STALE: f64 = 20.0;
 
 fn draw(out: &mut impl Write, lines: &[Line], eol: &str, color: bool) -> Result<()> {
     for line in lines {
@@ -57,7 +66,7 @@ fn probe_machines(state: &Mutex<State>, machines: &[machines::Machine]) {
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let at = Instant::now();
+    let at = clock();
     let mut st = state.lock().unwrap();
     for (slot, status) in st.machines.iter_mut().zip(statuses) {
         slot.history.record(status.load.as_ref().ok(), at);
@@ -79,13 +88,82 @@ fn watch_machine(state: &Mutex<State>, i: usize, m: &machines::Machine, wake: mp
         {
             let mut st = state.lock().unwrap();
             let slot = &mut st.machines[i];
-            slot.history
-                .record(status.load.as_ref().ok(), Instant::now());
+            slot.history.record(status.load.as_ref().ok(), clock());
             slot.status = Some(status);
             st.probed = Some(limits::now());
         }
         if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(period) {
             break;
+        }
+    }
+}
+
+/// Starts each machine's graphs from the last saved history.
+fn seed(state: &mut State) {
+    let Some(saved) = machines::load_saved() else {
+        return;
+    };
+    for slot in &mut state.machines {
+        if let Some(h) = saved.machines.get(&slot.machine.label) {
+            slot.history = h.clone();
+        }
+    }
+}
+
+fn save(state: &State) -> Result<()> {
+    machines::save(
+        state
+            .machines
+            .iter()
+            .map(|s| (s.machine.label.as_str(), &s.history)),
+    )
+}
+
+/// While the sampler runs, its history is the fuller one, so the popup shows
+/// it. Without a sampler, the popup saves its own for the next time.
+fn share_history(state: &Mutex<State>) {
+    let saved = machines::load_saved();
+    let mut st = state.lock().unwrap();
+    match saved {
+        Some(s) if s.pid != std::process::id() && clock() - s.written < SAMPLER_STALE => {
+            for slot in &mut st.machines {
+                if let Some(h) = s.machines.get(&slot.machine.label) {
+                    slot.history = h.clone();
+                }
+            }
+        }
+        _ => {
+            let _ = save(&st);
+        }
+    }
+}
+
+/// Samples every machine for good, so the popup opens on full graphs.
+fn sampler() -> Result<()> {
+    let (mut state, machines) = new_state();
+    seed(&mut state);
+    let state = Arc::new(Mutex::new(state));
+    for (i, m) in machines.into_iter().enumerate() {
+        let state = state.clone();
+        thread::spawn(move || {
+            loop {
+                let load = machines::sample(&m);
+                let period = if load.is_ok() {
+                    SAMPLE_PERIOD
+                } else {
+                    SAMPLE_OFFLINE_PERIOD
+                };
+                state.lock().unwrap().machines[i]
+                    .history
+                    .record(load.as_ref().ok(), clock());
+                thread::sleep(period);
+            }
+        });
+    }
+    loop {
+        thread::sleep(SAMPLE_PERIOD);
+        if let Err(e) = save(&state.lock().unwrap()) {
+            eprintln!("herdr-usage: saving the history: {e:#}");
         }
     }
 }
@@ -139,7 +217,8 @@ impl Drop for Screen {
 }
 
 fn interactive() -> Result<()> {
-    let (state, machines) = new_state();
+    let (mut state, machines) = new_state();
+    seed(&mut state);
     let state = Arc::new(Mutex::new(state));
     let (plan_wake, plan_rx) = mpsc::channel();
     {
@@ -165,7 +244,12 @@ fn interactive() -> Result<()> {
     let _screen = Screen::enter()?;
     let mut out = stdout();
     let mut scroll = 0usize;
+    let mut shared = Instant::now() - SHARE_PERIOD;
     loop {
+        if shared.elapsed() >= SHARE_PERIOD {
+            share_history(&state);
+            shared = Instant::now();
+        }
         let (cols, rows) = terminal::size()?;
         let (width, height) = (cols as usize, (rows as usize).max(3));
         let now = limits::now();
@@ -237,6 +321,7 @@ fn interactive() -> Result<()> {
             _ => {}
         }
     }
+    share_history(&state);
     Ok(())
 }
 
@@ -247,10 +332,12 @@ fn main() -> Result<()> {
             println!("{}", view::status_line(&limits::load(false), limits::now()));
             Ok(())
         }
+        Some("sample") => sampler(),
         Some("-h" | "--help") => {
             println!("herdr-usage          plan limits and machines, live");
             println!("herdr-usage --once   the same, printed once");
             println!("herdr-usage bar      one line of plan limits for Herdr's tab bar");
+            println!("herdr-usage sample   keep sampling machines, so the graphs open full");
             Ok(())
         }
         _ => interactive(),
