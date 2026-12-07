@@ -16,8 +16,13 @@ pub fn run(target: Option<&str>, script: &str, args: &[&str]) -> Result<String> 
                 line.push(' ');
                 line.push_str(&quote(a));
             }
+            let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
             let mut c = Command::new("ssh");
-            c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", t, &line]);
+            c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=4"])
+                .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"])
+                .arg("-o")
+                .arg(format!("ControlPath={runtime}/herdr-usage-%C"))
+                .args([t, &line]);
             c
         }
     };

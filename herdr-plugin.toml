@@ -1,8 +1,8 @@
 id = "herdr-usage"
 name = "Usage"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.9.5"
-description = "Claude and Codex plan limits and CPU, RAM and agents for every machine, in a popup"
+description = "Claude and Codex plan limits and live CPU, memory, disk and network for every machine"
 platforms = ["linux", "macos"]
 
 [[build]]
@@ -13,10 +13,21 @@ id = "open"
 title = "Show usage"
 command = ["herdr", "plugin", "pane", "open", "--plugin", "herdr-usage", "--entrypoint", "usage"]
 
+[[actions]]
+id = "panel"
+title = "Open usage as a side panel"
+command = ["herdr", "plugin", "pane", "open", "--plugin", "herdr-usage", "--entrypoint", "panel"]
+
 [[panes]]
 id = "usage"
 title = "Usage"
 placement = "popup"
 width = 100
-height = 24
+height = "90%"
+command = ["target/release/herdr-usage"]
+
+[[panes]]
+id = "panel"
+title = "Usage"
+placement = "split"
 command = ["target/release/herdr-usage"]

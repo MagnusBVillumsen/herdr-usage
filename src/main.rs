@@ -1,11 +1,12 @@
 mod limits;
 mod machines;
 mod shell;
+mod view;
 
 use std::io::{IsTerminal, Write, stdout};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{Local, TimeZone};
@@ -13,175 +14,13 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::style::{Color, Print, ResetColor, SetForegroundColor};
 use crossterm::{cursor, execute, queue, terminal};
 
-use limits::Window;
-use machines::{Machine, Status};
+use machines::History;
+use view::{Line, Slot, State};
 
-const PLAN_PERIOD: Duration = Duration::from_secs(120);
-const MACHINE_PERIOD: Duration = Duration::from_secs(5);
-
-type Plan = Option<Result<Vec<Window>, String>>;
-
-#[derive(Default)]
-struct State {
-    claude: Plan,
-    codex: Plan,
-    machines: Vec<(Machine, Option<Status>)>,
-    probed: Option<i64>,
-}
-
-type Line = Vec<(Option<Color>, String)>;
-
-fn level(p: f64) -> Color {
-    match p {
-        p if p >= 90.0 => Color::Red,
-        p if p >= 70.0 => Color::Yellow,
-        _ => Color::Green,
-    }
-}
-
-fn bar(line: &mut Line, p: f64, width: usize) {
-    let filled = ((p / 100.0 * width as f64).round() as usize).min(width);
-    line.push((Some(level(p)), "█".repeat(filled)));
-    line.push((Some(Color::DarkGrey), "░".repeat(width - filled)));
-}
-
-fn until(ts: i64) -> String {
-    let d = (ts - limits::now()).max(0);
-    let (days, hours, mins) = (d / 86400, d % 86400 / 3600, d % 3600 / 60);
-    match (days, hours) {
-        (0, 0) => format!("{mins}m"),
-        (0, _) => format!("{hours}h {mins:02}m"),
-        _ => format!("{days}d {hours}h"),
-    }
-}
-
-fn clock(ts: i64) -> String {
-    let Some(t) = Local.timestamp_opt(ts, 0).single() else {
-        return String::new();
-    };
-    if ts - limits::now() < 20 * 3600 {
-        t.format("%H:%M").to_string()
-    } else {
-        t.format("%a %H:%M").to_string()
-    }
-}
-
-fn gib(bytes: u64) -> f64 {
-    bytes as f64 / (1u64 << 30) as f64
-}
-
-fn first_line(e: &str, max: usize) -> String {
-    let line = e.lines().next().unwrap_or_default();
-    match line.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &line[..i]),
-        None => line.to_owned(),
-    }
-}
-
-fn plan_lines(lines: &mut Vec<Line>, name: &str, plan: &Plan) {
-    let head = format!("  {name:<9}");
-    match plan {
-        None => lines.push(vec![
-            (None, head),
-            (Some(Color::DarkGrey), "loading…".into()),
-        ]),
-        Some(Err(e)) => lines.push(vec![(None, head), (Some(Color::Yellow), first_line(e, 70))]),
-        Some(Ok(windows)) if windows.is_empty() => lines.push(vec![
-            (None, head),
-            (Some(Color::DarkGrey), "no limits reported".into()),
-        ]),
-        Some(Ok(windows)) => {
-            for (i, w) in windows.iter().enumerate() {
-                let label = if i == 0 { head.clone() } else { " ".repeat(11) };
-                let mut line = vec![(None, label), (None, format!("{:<7}", w.label))];
-                bar(&mut line, w.used, 24);
-                line.push((Some(level(w.used)), format!(" {:>3.0}%", w.used)));
-                if let Some(ts) = w.resets {
-                    line.push((
-                        Some(Color::DarkGrey),
-                        format!("   resets in {} · {}", until(ts), clock(ts)),
-                    ));
-                }
-                lines.push(line);
-            }
-        }
-    }
-}
-
-fn machine_line(m: &Machine, status: &Option<Status>) -> Line {
-    let name = format!("{:<12}", first_line(&m.label, 11));
-    let Some(s) = status else {
-        return vec![
-            (Some(Color::DarkGrey), "  · ".into()),
-            (None, name),
-            (Some(Color::DarkGrey), "checking…".into()),
-        ];
-    };
-    let l = match &s.load {
-        Ok(l) => l,
-        Err(e) => {
-            return vec![
-                (Some(Color::DarkGrey), "  ○ ".into()),
-                (Some(Color::DarkGrey), name),
-                (
-                    Some(Color::DarkGrey),
-                    format!("offline  {}", first_line(&e.to_string(), 54)),
-                ),
-            ];
-        }
-    };
-    let mut line = vec![(Some(Color::Green), "  ● ".into()), (None, name)];
-    bar(&mut line, l.cpu, 10);
-    line.push((None, format!(" {:>3.0}%   ", l.cpu)));
-    let mem = l.mem_used as f64 / l.mem_total as f64 * 100.0;
-    bar(&mut line, mem, 10);
-    line.push((
-        None,
-        format!(
-            " {:>5.1}/{:<5.0}GB  {:>5.1}/{:<3}",
-            gib(l.mem_used),
-            gib(l.mem_total),
-            l.load,
-            l.cores
-        ),
-    ));
-    if let Some(a) = &s.agents {
-        let parts = [
-            (a.working, "working", Color::Cyan),
-            (a.blocked, "waiting", Color::Yellow),
-            (a.idle, "idle", Color::DarkGrey),
-        ];
-        let mut first = true;
-        line.push((None, "  ".into()));
-        for (n, what, color) in parts.into_iter().filter(|p| p.0 > 0) {
-            if !first {
-                line.push((Some(Color::DarkGrey), " · ".into()));
-            }
-            first = false;
-            line.push((Some(color), format!("{n} {what}")));
-        }
-        if first {
-            line.push((Some(Color::DarkGrey), "no agents".into()));
-        }
-    }
-    line
-}
-
-fn render(state: &State) -> Vec<Line> {
-    let dim = |s: &str| vec![(Some(Color::DarkGrey), s.to_owned())];
-    let mut lines = vec![dim(" Plan limits"), vec![]];
-    plan_lines(&mut lines, "Claude", &state.claude);
-    plan_lines(&mut lines, "Codex", &state.codex);
-    lines.push(vec![]);
-    lines.push(dim(
-        " Machines        CPU                RAM                         load     agents",
-    ));
-    lines.push(vec![]);
-    for (m, s) in &state.machines {
-        lines.push(machine_line(m, s));
-    }
-    lines
-}
+/// The cache decides when the network is asked; this only re-reads it.
+const PLAN_PERIOD: Duration = Duration::from_secs(30);
+const MACHINE_PERIOD: Duration = Duration::from_secs(3);
+const OFFLINE_PERIOD: Duration = Duration::from_secs(15);
 
 fn draw(out: &mut impl Write, lines: &[Line], eol: &str, color: bool) -> Result<()> {
     for line in lines {
@@ -193,61 +32,93 @@ fn draw(out: &mut impl Write, lines: &[Line], eol: &str, color: bool) -> Result<
         }
         queue!(out, Print(eol))?;
     }
-    Ok(out.flush()?)
+    Ok(())
 }
 
-/// Runs `work` now and then every `period`, or sooner when woken.
-fn every(period: Duration, wake: mpsc::Receiver<()>, mut work: impl FnMut()) {
+/// Runs `work` now and then every `period`, or sooner when woken. The flag
+/// tells `work` whether it was woken.
+fn every(period: Duration, wake: mpsc::Receiver<()>, mut work: impl FnMut(bool)) {
+    let mut woken = false;
     loop {
-        work();
-        if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(period) {
-            break;
+        work(woken);
+        match wake.recv_timeout(period) {
+            Ok(()) => woken = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => woken = false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-fn fetch_plans(state: &Mutex<State>) {
-    let (claude, codex) = thread::scope(|s| {
-        let claude = s.spawn(limits::claude);
-        let codex = s.spawn(limits::codex);
-        (claude.join(), codex.join())
-    });
-    let flat = |r: thread::Result<Result<Vec<Window>>>| match r {
-        Ok(r) => r.map_err(|e| e.to_string()),
-        Err(_) => Err("crashed".into()),
-    };
-    let mut st = state.lock().unwrap();
-    st.claude = Some(flat(claude));
-    st.codex = Some(flat(codex));
-}
-
-fn probe_machines(state: &Mutex<State>, machines: &[Machine]) {
-    let statuses: Vec<Status> = thread::scope(|s| {
+fn probe_machines(state: &Mutex<State>, machines: &[machines::Machine]) {
+    let statuses: Vec<_> = thread::scope(|s| {
         let handles: Vec<_> = machines
             .iter()
             .map(|m| s.spawn(move || machines::probe(m)))
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    let at = Instant::now();
     let mut st = state.lock().unwrap();
-    for ((_, slot), status) in st.machines.iter_mut().zip(statuses) {
-        *slot = Some(status);
+    for (slot, status) in st.machines.iter_mut().zip(statuses) {
+        slot.history.record(status.load.as_ref().ok(), at);
+        slot.status = Some(status);
     }
     st.probed = Some(limits::now());
 }
 
-fn once() -> Result<()> {
+/// Probes one machine until the screen closes; an offline machine is asked
+/// less often, so its SSH timeouts do not hold up the others.
+fn watch_machine(state: &Mutex<State>, i: usize, m: &machines::Machine, wake: mpsc::Receiver<()>) {
+    loop {
+        let status = machines::probe(m);
+        let period = if status.load.is_ok() {
+            MACHINE_PERIOD
+        } else {
+            OFFLINE_PERIOD
+        };
+        {
+            let mut st = state.lock().unwrap();
+            let slot = &mut st.machines[i];
+            slot.history
+                .record(status.load.as_ref().ok(), Instant::now());
+            slot.status = Some(status);
+            st.probed = Some(limits::now());
+        }
+        if let Err(mpsc::RecvTimeoutError::Disconnected) = wake.recv_timeout(period) {
+            break;
+        }
+    }
+}
+
+fn new_state() -> (State, Vec<machines::Machine>) {
     let machines = machines::list();
-    let state = Mutex::new(State {
-        machines: machines.iter().map(|m| (m.clone(), None)).collect(),
-        ..State::default()
-    });
+    let state = State {
+        plans: None,
+        machines: machines
+            .iter()
+            .map(|m| Slot {
+                machine: m.clone(),
+                status: None,
+                history: History::default(),
+            })
+            .collect(),
+        probed: None,
+    };
+    (state, machines)
+}
+
+fn once() -> Result<()> {
+    let (state, machines) = new_state();
+    let state = Mutex::new(state);
     thread::scope(|s| {
-        s.spawn(|| fetch_plans(&state));
+        s.spawn(|| state.lock().unwrap().plans = Some(limits::load(false)));
         s.spawn(|| probe_machines(&state, &machines));
     });
-    let lines = render(&state.lock().unwrap());
-    draw(&mut stdout(), &lines, "\n", stdout().is_terminal())
+    let lines = view::render(&state.lock().unwrap(), 100, false, limits::now());
+    let mut out = stdout();
+    let color = out.is_terminal();
+    draw(&mut out, &lines, "\n", color)?;
+    Ok(out.flush()?)
 }
 
 struct Screen;
@@ -267,70 +138,121 @@ impl Drop for Screen {
     }
 }
 
-fn main() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("--once") {
-        return once();
-    }
-    let machines = machines::list();
-    let state = Arc::new(Mutex::new(State {
-        machines: machines.iter().map(|m| (m.clone(), None)).collect(),
-        ..State::default()
-    }));
+fn interactive() -> Result<()> {
+    let (state, machines) = new_state();
+    let state = Arc::new(Mutex::new(state));
     let (plan_wake, plan_rx) = mpsc::channel();
-    let (machine_wake, machine_rx) = mpsc::channel();
-    {
-        let state = state.clone();
-        thread::spawn(move || every(PLAN_PERIOD, plan_rx, || fetch_plans(&state)));
-    }
     {
         let state = state.clone();
         thread::spawn(move || {
-            every(MACHINE_PERIOD, machine_rx, || {
-                probe_machines(&state, &machines)
+            every(PLAN_PERIOD, plan_rx, |force| {
+                let plans = limits::load(force);
+                state.lock().unwrap().plans = Some(plans);
             })
         });
     }
+    let machine_wake: Vec<_> = machines
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let (wake, rx) = mpsc::channel();
+            let state = state.clone();
+            thread::spawn(move || watch_machine(&state, i, &m, rx));
+            wake
+        })
+        .collect();
 
     let _screen = Screen::enter()?;
     let mut out = stdout();
+    let mut scroll = 0usize;
     loop {
+        let (cols, rows) = terminal::size()?;
+        let (width, height) = (cols as usize, (rows as usize).max(3));
+        let now = limits::now();
         let st = state.lock().unwrap();
         let updated = st
             .probed
-            .map(|ts| format!("updated {}", clock(ts)))
+            .and_then(|ts| Local.timestamp_opt(ts, 0).single())
+            .map(|t| format!("updated {}", t.format("%H:%M:%S")))
             .unwrap_or_default();
-        let mut lines = vec![vec![]];
-        lines.extend(render(&st));
+        let body = view::render(&st, width, true, now);
         drop(st);
-        lines.push(vec![]);
-        lines.push(vec![(
+
+        let room = height - 2;
+        scroll = scroll.min(body.len().saturating_sub(room));
+        let keys = if body.len() > room {
+            " r refresh · j/k scroll · q close"
+        } else {
+            " r refresh · q close"
+        };
+        let used = keys.chars().count() + updated.len() + 1;
+        let updated = if used < width { updated } else { String::new() };
+        let gap = width.saturating_sub(keys.chars().count() + updated.len() + 1);
+        let footer = vec![(
             Some(Color::DarkGrey),
-            format!(" r refresh · q close{updated:>58}"),
-        )]);
-        queue!(
-            out,
-            cursor::MoveTo(0, 0),
-            terminal::Clear(terminal::ClearType::All)
-        )?;
-        draw(&mut out, &lines, "\r\n", true)?;
+            format!("{keys}{}{updated} ", " ".repeat(gap)),
+        )];
+
+        let mut lines = vec![vec![]];
+        lines.extend(
+            body.iter()
+                .skip(scroll)
+                .take(room)
+                .map(|l| view::clip(l, width)),
+        );
+        lines.resize(height - 1, vec![]);
+        lines.push(view::clip(&footer, width));
+        // Overwrite in place and flush once, so a frame never shows half drawn.
+        let (last, rest) = lines.split_last().unwrap();
+        queue!(out, cursor::MoveTo(0, 0))?;
+        draw(&mut out, rest, "\x1b[K\r\n", true)?;
+        draw(&mut out, std::slice::from_ref(last), "\x1b[K", true)?;
+        out.flush()?;
 
         if !event::poll(Duration::from_millis(500))? {
             continue;
         }
-        if let Event::Key(k) = event::read()? {
-            if k.kind != KeyEventKind::Press {
-                continue;
-            }
-            match k.code {
-                KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => break,
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
-                KeyCode::Char('r') => {
-                    let _ = plan_wake.send(());
-                    let _ = machine_wake.send(());
+        let Event::Key(k) = event::read()? else {
+            continue;
+        };
+        if k.kind != KeyEventKind::Press {
+            continue;
+        }
+        let page = room.saturating_sub(1).max(1);
+        match k.code {
+            KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => break,
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
+            KeyCode::Char('r') => {
+                let _ = plan_wake.send(());
+                for w in &machine_wake {
+                    let _ = w.send(());
                 }
-                _ => {}
             }
+            KeyCode::Char('j') | KeyCode::Down => scroll += 1,
+            KeyCode::Char('k') | KeyCode::Up => scroll = scroll.saturating_sub(1),
+            KeyCode::Char(' ') | KeyCode::PageDown => scroll += page,
+            KeyCode::PageUp => scroll = scroll.saturating_sub(page),
+            KeyCode::Char('g') | KeyCode::Home => scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => scroll = usize::MAX,
+            _ => {}
         }
     }
     Ok(())
+}
+
+fn main() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--once") => once(),
+        Some("bar") => {
+            println!("{}", view::status_line(&limits::load(false), limits::now()));
+            Ok(())
+        }
+        Some("-h" | "--help") => {
+            println!("herdr-usage          plan limits and machines, live");
+            println!("herdr-usage --once   the same, printed once");
+            println!("herdr-usage bar      one line of plan limits for Herdr's tab bar");
+            Ok(())
+        }
+        _ => interactive(),
+    }
 }
